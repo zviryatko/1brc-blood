@@ -1,0 +1,299 @@
+namespace brc
+
+// Keep up to 23 name bytes in the slot. Only longer names need a file
+// comparison on a hit. A billion rows fit in i32, but their sum needs i64.
+@align(64)
+@derive(Copy)
+struct Station {
+    first: u64 = 0, second: u64 = 0, extra: u64 = 0, size: u64 = 0,
+    start: u64 = 0, sum: i64 = 0,
+    count: i32 = 0, low: i16 = 0, high: i16 = 0
+}
+
+@inline(always)
+@overflow(wrap)
+fn add(mut table: Vec<Station>, data: [u8], row: Station) {
+    let mask = table.len() - 1
+    // Mask the high 18 bits to the current power-of-two table size.
+    let hash = (row.first + row.second * 31 + row.extra) * 11400714819323198485u64
+    let i = (hash >> 46) & mask
+    // A nonempty key of at most 23 bytes fits entirely in the first
+    // slot's key fields. Only misses and longer names need the probe loop.
+    if row.size >= 24 || !key_fields_match(table[i], row) {
+        loop {
+            let old = table[i]
+            if old.count == 0 {
+                table[i] = row
+                return
+            }
+            if key_fields_match(old, row) &&
+                (row.size < 24 || std.bytes.eq(data[old.start..old.start + old.size], data[row.start..row.start + row.size])) {
+                break
+            }
+            i = (i + 1) & mask
+        }
+    }
+    table[i].low = std.num.min(table[i].low, row.low)
+    table[i].high = std.num.max(table[i].high, row.high)
+    table[i].sum += row.sum
+    table[i].count += row.count
+}
+
+@inline(always)
+fn key_fields_match(a: Station, b: Station) -> bool {
+    ((a.first ^ b.first) | (a.second ^ b.second) |
+        (a.extra ^ b.extra) | (a.size ^ b.size)) == 0
+}
+
+// Pad only the final partial word. No loads outside the mapping.
+@inline(always)
+fn word(data: [u8], pos: u64) -> u64 {
+    if pos + 8 <= data.len() { return std.bytes.load_u64_le(data, pos) }
+    tail_word(data, pos)
+}
+
+@cold
+fn tail_word(data: [u8], pos: u64) -> u64 {
+    if pos >= data.len() { return 0 }
+    let bits = 0u64
+    for j in pos..data.len() {
+        bits = bits | (data[j].to_u64() << ((j - pos) * 8))
+    }
+    bits
+}
+
+// XOR turns semicolons into zeros. Subtracting one marks the first
+// zero byte's high bit, so a trailing-zero count locates the separator.
+@inline(always)
+@overflow(wrap)
+fn separators(w: u64) -> u64 {
+    let x = w ^ 0x3b3b3b3b3b3b3b3bu64
+    (x - 0x0101010101010101u64) & (x ^ 0xffffffffffffffffu64) & 0x8080808080808080u64
+}
+
+@inline(always)
+@overflow(wrap)
+fn read_row(data: [u8], mut i: u64) -> Station {
+    let start = i
+    let first = word(data, i)
+    let second = word(data, i + 8)
+    let extra = 0u64
+    let bytes = if i + 32 <= data.len() { std.simd.u8x32.load_slice(data, i) }
+        else { std.simd.u8x32.load_tail(data, i, 0) }
+    let lf = std.simd.boolx32.bitmask(bytes == std.simd.u8x32.splat(10))
+    let marks = std.simd.boolx32.bitmask(bytes == std.simd.u8x32.splat(59))
+    if (marks & 0xffffff) != 0 {
+        let length = marks.to_u64().trailing_zeros()
+        // Clear all lanes from the first semicolon onward, leaving a
+        // zero-padded key that can be compared as three machine words.
+        let positions = std.simd.u8x32.from_array([
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+        ])
+        let keep = positions < std.simd.u8x32.splat(length.to_u8())
+        let key = std.simd.u8x32.to_array(std.simd.u8x32.select(keep, bytes, std.simd.u8x32.splat(0)))
+        first = std.bytes.load_u64_le(key, 0)
+        second = std.bytes.load_u64_le(key, 8)
+        extra = std.bytes.load_u64_le(key, 16)
+        i += length
+    } else {
+        // Fold the suffix of long names and confirm equality against the file.
+        i += 16
+        loop {
+            assert i < data.len()
+            let block = word(data, i)
+            let found = separators(block)
+            if found != 0 {
+                let bits = found.trailing_zeros() - 7
+                extra = extra * 31 + (block & ((1u64 << bits) - 1))
+                i += bits >> 3
+                break
+            }
+            extra = extra * 31 + block
+            i += 8
+        }
+    }
+    let size = i - start
+    i += 1
+    // ASCII digits have bit 4 set. '-' and '.' both have it clear.
+    let raw = word(data, i)
+    // The dot is the first non-digit after byte zero. Align it to
+    // byte 3, clearing a possible minus sign before packing the digits.
+    let dot_bit = ((raw ^ 0x10101000u64) & 0x10101000u64).trailing_zeros()
+    let negative = 1 - ((raw >> 4) & 1)
+    let aligned = (raw & (0xffffffffffffffffu64 << (negative * 8))) << (28 - dot_bit)
+    // Digits occupy bytes 1, 2 and 4. Multiply by 100, 10 and 1
+    // simultaneously, collecting the result in bits 32..41.
+    let digits = aligned & 0x0f000f0f00u64
+    let magnitude = ((digits * 0x640a0001u64) >> 32) & 1023
+    let value = magnitude.to_i64() * (1 - 2 * negative.to_i64())
+    // Find the next record independently of temperature decoding.
+    if lf != 0 {
+        i = start + lf.to_u64().trailing_zeros() + 1
+    } else {
+        i += (dot_bit >> 3) + 3
+        if ((aligned >> 40) & 255) == 13 { i += 1 }
+    }
+    Station { first, second, extra, start, size, low: value.to_i16(), high: value.to_i16(), sum: value, count: 1 }
+}
+
+fn boundary(data: [u8], pos: u64, limit: u64) -> u64 {
+    let i = pos
+    loop {
+        if i == 0 || i >= limit || data[i - 1] == 10 { return i }
+        i += 1
+    }
+}
+
+@inline(never)
+fn finish(mut table: Vec<Station>, data: [u8], start: u64, limit: u64) {
+    let i = start
+    loop {
+        if i >= limit { break }
+        let row = read_row(data, mut i)
+        add(mut table, data, row)
+    }
+}
+
+fn scan(data: [u8], start: u64, limit: u64) -> Vec<Station> {
+    // Use a sparse table for long scans. Short scans and the final merge
+    // can hold all 10,000 stations in a smaller allocation.
+    let capacity = if limit - start >= 16777216 { 262144u64 } else { 32768u64 }
+    let table = Vec.filled<Station>(capacity, Station {})
+    // Interleave three independent streams to overlap parsing and table loads.
+    let split1 = boundary(data, start + (limit - start) / 3, limit)
+    let split2 = boundary(data, start + (limit - start) * 2 / 3, limit)
+    let left = start
+    let middle = split1
+    let right = split2
+    loop {
+        if left >= split1 || middle >= split2 || right >= limit { break }
+        let a = read_row(data, mut left)
+        let b = read_row(data, mut middle)
+        let c = read_row(data, mut right)
+        add(mut table, data, a)
+        add(mut table, data, b)
+        add(mut table, data, c)
+    }
+    finish(mut table, data, left, split1)
+    finish(mut table, data, middle, split2)
+    finish(mut table, data, right, limit)
+    table
+}
+
+fn mean(sum: i64, count: i64) -> i64 {
+    // Nearest tenth, with exact ties toward positive infinity.
+    if sum < 0 { -((-sum + (count - 1) / 2) / count) }
+    else { (sum + count / 2) / count }
+}
+
+fn temperature(value: i64) -> str {
+    let magnitude = if value < 0 { -value } else { value }
+    let sign = if value < 0 { "-" } else { "" }
+    "${sign}${magnitude / 10}.${magnitude % 10}"
+}
+
+fn calculate(data: [u8]) -> str needs { std.tasks.Tasks } fails { std.Malformed } {
+    let n = data.len()
+    let workers = std.num.min(std.tasks.Tasks.width(), 1 + n / 65536)
+    let ranges = Vec.with_capacity<(u64, u64)>(workers)
+    let start = 0u64
+    for part in 1..=workers {
+        let end = boundary(data, n * part / workers, n)
+        ranges.push((start, end))
+        start = end
+    }
+    let tables = std.tasks.par_map(ranges.view_of()) { r => scan(data, r.0, r.1) }
+    let totals = Vec.filled<Station>(32768, Station {})
+    for table in tables {
+        for row in table {
+            if row.count != 0 { add(mut totals, data, row) }
+        }
+    }
+    let rows = Vec.with_capacity<(str, Station)>(10000)
+    for row in totals {
+        if row.count == 0 { continue }
+        let name = std.text.from_utf8_slice(data[row.start..row.start + row.size])?
+        rows.push((move name, row))
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let lines = Vec.with_capacity<str>(rows.len())
+    for (name, row) in rows {
+        let avg = mean(row.sum, row.count.to_i64())
+        lines.push("$name;${temperature(row.low.to_i64())};${temperature(avg)};${temperature(row.high.to_i64())}\n")
+    }
+    std.text.join(lines, "")
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let path = if args.len() > 0 { args[0].clone() } else { "input.txt" }
+        let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        let result = try calculate(file.view_of())
+        std.ReadMap.close(move file)?
+        std.sys.Stdio.write_out(result?)?
+    }
+}
+
+test "round to nearest tenth with ties toward positive infinity" {
+    assert mean(1, 2) == 1
+    assert mean(-1, 2) == 0
+    assert mean(-5, 3) == -2
+    assert mean(999000000000, 1000000000) == 999
+}
+
+test "sort station names, distinguish hash collisions, and handle CRLF and EOF" {
+    provide { std.tasks.PoolTasks } {
+        let data = "Łódź;-0.1\r\nBB;-99.9\nAa;99.9\nA B;0.0\nA;1.0\nŁódź;0.0"
+        let expected = "A;1.0;1.0;1.0\nA B;0.0;0.0;0.0\nAa;99.9;99.9;99.9\nBB;-99.9;-99.9;-99.9\nŁódź;-0.1;0.0;0.0\n"
+        assert calculate(data)? == expected
+        assert calculate("")? == ""
+    }
+}
+
+test "merge rows split across workers" {
+    provide { std.tasks.PoolTasks } {
+        let data = ""
+        for i in 0..10000 { data.push("Hamburg;12.0\nHamburg;34.2\n") }
+        assert calculate(data)? == "Hamburg;12.0;23.1;34.2\n"
+    }
+}
+
+test "word boundaries, common prefixes, and a partial final word" {
+    provide { std.tasks.PoolTasks } {
+        let data = ""
+        let expected = ""
+        let name = ""
+        for i in 1..=100 {
+            name.push("x")
+            data.push("$name;-99.9\r\n$name;99.9\n")
+            expected.push("$name;-99.9;0.0;99.9\n")
+        }
+        data.push("z;-0.4")
+        expected.push("z;-0.4;-0.4;-0.4\n")
+        assert calculate(data)? == expected
+    }
+}
+
+test "decode every temperature and handle long rows without a final newline" {
+    let name = "abcdefghijklmnopqrstuvwxyz0123456789"
+    for j in 0..1999 {
+        let value = j.to_i64() - 999
+        let text = temperature(value)
+        let data = "A;$text\r\n$name;$text"
+        let cursor = 0u64
+        let a = read_row(data, mut cursor)
+        let b = read_row(data, mut cursor)
+        assert a.sum == value && b.sum == value
+        assert b.size == name.len()
+    }
+}
+
+test "two names sharing an initial slot retain independent statistics" {
+    provide { std.tasks.PoolTasks } {
+        // Both hashes start at slot 155047 before masking to the table size.
+        let data = "S16;2.0\nS107;3.0\nS16;-1.0\nS107;4.0\n"
+        assert calculate(data)? == "S107;3.0;3.5;4.0\nS16;-1.0;0.5;2.0\n"
+    }
+}

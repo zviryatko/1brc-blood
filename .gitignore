@@ -1,0 +1,13 @@
+/brc
+/input.txt
+/measurements.txt
+/.tools/
+/install.sh
+*.csv
+*.txt
+*.out
+*.bin
+*.dat
+*.gz
+
+*.txt.??????
