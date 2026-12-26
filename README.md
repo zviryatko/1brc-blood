@@ -1,145 +1,154 @@
 # One Billion Row Challenge in Blood
 
-[Challenge rules](https://1brc.dev/#%F0%9F%92%AA-the-challenge) · [Blood guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/README.md)
+[main.blood](main.blood) processes **1 billion rows in 0.788 s** with a warm
+Linux page cache, or **0.917 s** on a RAM disk. Both timings use eight cores
+of a Ryzen 9 9950X3D and the same 15.42 GB synthetic file with 10,000 stations.
 
-One billion measurements, 10,000 stations and 15.42 GB of UTF-8 text.
-On eight pinned cores of a Ryzen 9 9950X3D, this implementation took
-**0.917 s on tmpfs** and **0.788 s with a warm filesystem cache**.
-These are local measurements on synthetic data. See the [benchmark details](#wall-clock-benchmark).
+[Algorithm](#how-it-works) · [Benchmarks](#benchmarks) · [Challenge rules](https://1brc.dev/) · [Blood guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/README.md)
 
-[Read the illustrated walkthrough](docs/walkthrough.md) · [Blood source](main.blood)
+## Build and run
 
-## Quick start
-
-Tested with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
-on Linux x86-64. The solver and six tests are in one source file and
-use only the Blood standard library.
+The solver uses only the Blood standard library. Tested on Linux x86-64
+with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24).
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood test --release
 blood build --release -o brc
-printf 'Hamburg;12.0\nHamburg;34.2\n' > sample.txt
-./brc sample.txt
+./scripts/generate.sh 1000000 sample.txt
+BLOOD_THREADS=8 ./brc sample.txt
 ```
 
-## Generate the input
-
-The repository contains no measurement data. The generator needs Bash,
-curl, GNU coreutils and a C++17 compiler (g++ by default). It fetches a
-checksum-verified list of station names and writes a new file without
-overwriting an existing one. Allow at least 16 GB free for the full input.
-
-```sh
-./scripts/generate.sh 1000000 million.txt
-./brc million.txt
-./scripts/generate.sh 1000000000 measurements.txt
-./brc measurements.txt
-```
-
-The default is one billion rows in `measurements.txt`. The generator uses
-the first 10,000 distinct names from the [1BRC station list](https://github.com/gunnarmorling/1brc/blob/db064194be375edc02d6dbcd21268ad40f7e2869/data/weather_stations.csv),
-adapted from [SimpleMaps World Cities](https://simplemaps.com/data/world-cities)
-under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-It discards latitudes and generates uniform random stations and temperatures
-from −99.9 to 99.9 °C in tenths using MT19937 with seed 42. The full file
-matched the original local benchmark input byte for byte. This distribution
-differs from the official Java generator.
-
-Run `./scripts/check.sh` to run the Blood tests and compare 250,000 generated
-rows with a separate Python 3 reference.
+Input is `station;temperature`. Output is `station;min;mean;max`, sorted by
+station name. The input path defaults to `input.txt`. Keep the file unchanged
+while it is mapped. The parser assumes valid challenge input and can trap
+on malformed rows. It accepts LF, CRLF and a final row without a newline.
 
 ## How it works
 
-The path defaults to `input.txt`. Set `BLOOD_THREADS` to control the worker
-pool, for example `BLOOD_THREADS=8 ./brc measurements.txt`.
+### Three cursors per worker
 
-Use a regular file that stays unchanged during the run. The parser assumes
-valid challenge rows with a UTF-8 station name, a semicolon and a temperature
-with one fractional digit. It accepts LF, CRLF and an unterminated last row.
-Malformed input can trap.
+The program maps the file read-only. Each worker gets a chunk and splits it
+into three ranges. Every cut moves forward to a line boundary. A cursor
+stores the byte offset of the next row in its range.
 
-For input `Hamburg;12.0` and `Hamburg;34.2` on separate lines, the output is
-`Hamburg;12.0;23.1;34.2`. Rows are sorted by station name in Blood string
-order. Means round to the nearest tenth with exact ties toward positive
+In this 86-byte example, the cuts at 28 and 57 move to 30 and 58. Read
+across the diagram for one pass through the loop, then down each column
+to follow a cursor.
+
+![Three cursors advance from bytes 0, 30 and 58 to 10, 40 and 67.](docs/three-cursors.png)
+
+```blood
+let a = read_row(data, mut left)
+let b = read_row(data, mut middle)
+let c = read_row(data, mut right)
+add(mut table, data, a)
+add(mut table, data, b)
+add(mut table, data, c)
+```
+
+All three reads run on one thread. The CPU knows the three starting
+addresses in advance, so it can work on one row while waiting for another
+load. When one range ends, the worker finishes the others individually.
+
+### Find the next row in one scan
+
+The worker loads 32 bytes and uses SIMD to compare all positions with
+`;` and then with the newline character. Each comparison produces a
+32-bit mask with one bit per byte. Counting trailing zeros gives the first
+matching position.
+
+![The scan starts at Oslo. The first newline is at byte 9, so the next window starts at Rome at byte 10.](docs/overlapping-scans.png)
+
+The first window contains semicolons at 4, 14 and 24 and newlines at 9,
+19 and 29. Only the first of each matters for Oslo. The worker keeps
+bytes 0–3 as the name and advances to byte 10. The next scan can start
+while the CPU converts Oslo’s temperature. Windows overlap, but each row
+updates the table once.
+
+The last partial window is zero-padded. For names longer than 23 bytes,
+the scanner continues in eight-byte steps. If the newline lies outside
+the window, the decimal point and fixed fractional digit give the row end.
+
+### Parse temperatures without floating point
+
+The input has exactly one fractional digit, so the solver stores tenths.
+It aligns the decimal point at byte 3 and keeps the low four bits of the
+digits in bytes 1, 2 and 4.
+
+```blood
+let digits = aligned & 0x0f000f0f00u64
+let magnitude = ((digits * 0x640a0001u64) >> 32) & 1023
+```
+
+The multiplier places the contributions of all three digits in the same
+ten bits. For `21.4`, the result is `2 × 100 + 1 × 10 + 4 = 214`.
+The sign is applied last, so `-7.3` becomes `-73`.
+
+### Resolve collisions and merge results
+
+Each worker writes to its own hash table without locks. A 64-byte slot
+holds the name length, three words of key data, the file offset and the
+running statistics. A name of up to 23 bytes fits in the key. Longer
+names require checking the original bytes in the file.
+
+In the example, Akola and Rize both hash to slot 324. If the names differ,
+the worker checks the next slot until it finds a match or an empty slot.
+
+![Akola takes slot 324. Rize moves to 325 and updates it on its next visit.](docs/lookup.png)
+
+Large chunks use 262,144 slots each. Chunks under 16 MiB and the final
+merge use 32,768 slots. Eight large worker tables plus the merge table
+occupy 130 MiB. Min and max use 16 bits, counts use 32 bits and sums use
+64 bits, enough for a billion readings from one station.
+
+The merge adds sums and counts across workers before dividing. This gives
+each reading equal weight, even if a station appears more often in one
+chunk. The mean rounds to the nearest tenth with ties toward positive
 infinity.
 
-### Read three rows per turn
+## Generate and verify data
 
-Each worker owns one line-aligned chunk of a read-only file mapping.
-It starts three cursors about a third of a chunk apart. A cursor holds
-the byte position of its next row. In this nine-row example the first
-turn reads Oslo, Akola and Rize. While the CPU waits for a row from one
-cursor, it can work on a row from another. Once one cursor reaches its
-boundary, the worker finishes the remaining rows individually.
+```sh
+./scripts/check.sh
+./scripts/generate.sh 1000000000 measurements.txt
+```
 
-![One worker advances three independent cursors through nine input rows](docs/three-cursors.png)
+The check runs six Blood tests and compares 250,000 generated rows with
+a Python 3 reference. The generator needs Bash, curl, GNU coreutils and
+a C++17 compiler. It verifies the downloaded station list and refuses to
+overwrite an existing file. Allow 16 GB free for the full input.
 
-### Find the next row independently of temperature conversion
+The generator uses the first 10,000 distinct names from the
+[1BRC station list](https://github.com/gunnarmorling/1brc/blob/db064194be375edc02d6dbcd21268ad40f7e2869/data/weather_stations.csv),
+adapted from [SimpleMaps World Cities](https://simplemaps.com/data/world-cities)
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+MT19937 with seed 42 picks stations and temperatures uniformly from
+10,000 names and 1,999 values between −99.9 and 99.9 °C. This reproduces
+the local benchmark file byte for byte. The official Java generator uses
+a different distribution.
 
-The CPU compares a 32-byte window against a semicolon and a newline.
-The first match of each kind gives the end of the name and the start of
-the next record. In the example the window advances 10 bytes to Rome.
-A packed multiply converts the digits to integer tenths. The scanner
-pads the final partial window and handles long names in eight-byte steps.
+## Benchmarks
 
-![Two overlapping 32-byte windows start at Oslo and then Rome](docs/overlapping-scans.png)
+```sh
+./benchmark.sh --warm-fs   # Preload the original file and check residency
+./benchmark.sh             # Copy the input to tmpfs before timing
+```
 
-### Update one private table per worker
+Both modes accept an optional input path and default to `measurements.txt`.
+Install Hyperfine, Python 3 and util-linux. Set `RAMDISK` to an executable
+tmpfs if `/tmp` is on disk. The default mode needs space there for the
+entire file. Warm mode uses `fincore` to check the file is fully cached.
 
-The hash picks the first slot to check. The name and its length sit next
-to the statistics, so short names usually take one lookup. A mismatch
-advances the search one slot at a time. Names longer than 23 bytes require
-a full byte comparison with the mapped file. Akola and Rize both start at
-slot 324 in the small table below.
+Hyperfine times five complete executions after one warmup, including
+startup, output and exit. The script drops the fastest and slowest runs
+and averages the other three. Check that CPUs 0–7 map to eight different
+cores with `lscpu -e=CPU,CORE`.
 
-![Akola occupies 324, so Rize moves to 325 and updates it on the next visit](docs/lookup.png)
+### Warm Btrfs file, seconds
 
-Workers update their own tables without locks. For chunks of at least
-16 MiB, each worker uses 262,144 aligned slots (16 MiB). Smaller chunks and
-the merge step use 32,768 slots (2 MiB). Eight large tables and the merge
-table use 130 MiB. Min and max use 16-bit tenths, counts use 32 bits and
-sums use 64 bits. The final pass combines the sums and counts before
-rounding, so a worker with more readings gets the correct weight.
-
-## Wall-clock benchmark
-
-Run `./benchmark.sh` after building. It uses `measurements.txt` by default
-or accepts an input path. It requires Linux, Hyperfine, taskset, Python 3
-and an executable tmpfs with room for a copy of the input. Set `RAMDISK`
-if your tmpfs is somewhere other than `/tmp`. Check with `lscpu -e=CPU,CORE`
-that CPUs 0–7 represent eight separate cores.
-
-For a warm filesystem benchmark, run `./benchmark.sh --warm-fs` with an
-optional input path. This mode reads the original file into the Linux page
-cache and runs the untimed warmup. It uses `fincore` from util-linux to
-verify residency before timing and stops if the file is only partly cached.
-The input stays on its original filesystem. Only the executable and small
-benchmark files need tmpfs space. Pages can still be evicted under memory
-pressure. Report this mode separately from the default RAM-disk results.
-
-Following the [original evaluation procedure](https://github.com/gunnarmorling/1brc#evaluation),
-the script runs one untimed warmup, then measures five complete executions
-on CPUs 0–7. Timing includes process startup, reading the mapped data,
-aggregation, writing the output and process exit. Building and copying
-files to RAM happen outside the timed interval. Use the script's final
-trimmed mean, which drops the fastest and slowest runs.
-
-### Local results
-
-AMD Ryzen 9 9950X3D, 93 GiB usable RAM, Linux, Blood 0.0.24 release build,
-Hyperfine 1.19.0. The synthetic input had 1 billion rows, 10,000 stations
-and 15,420,094,921 bytes. This machine and file differ from the official
-leaderboard setup. Blood prints the semicolon-separated 1brc.dev format.
-
-### Warm filesystem comparison
-
-Each program read the same Btrfs file through the Linux page cache.
-Before each batch we read the whole input, ran one untimed warmup and
-verified full residency with `fincore`. Each batch used five Hyperfine
-runs on CPUs 0–7. Round 1 ran Blood, thomaswue, artsiomkorzun and jerrinot.
-Round 2 reversed the order. Times in seconds include process startup,
-output and exit. The last column averages the two trimmed means.
+Each entry read the same 15,420,094,921-byte file. The Java entries used
+GraalVM 21.0.2 Native Image with their upstream flags. Round two reversed
+the order of round one. The mean averages both trimmed results.
 
 | Implementation | Round 1 | Round 2 | Mean |
 | --- | ---: | ---: | ---: |
@@ -148,16 +157,15 @@ output and exit. The last column averages the two trimmed means.
 | [thomaswue](https://github.com/gunnarmorling/1brc/blob/db064194be375edc02d6dbcd21268ad40f7e2869/src/main/java/dev/morling/onebrc/CalculateAverage_thomaswue.java) | 1.005103 | 0.998791 | **1.001947** |
 | [jerrinot](https://github.com/gunnarmorling/1brc/blob/db064194be375edc02d6dbcd21268ad40f7e2869/src/main/java/dev/morling/onebrc/CalculateAverage_jerrinot.java) | 1.311201 | 1.312076 | **1.311639** |
 
-The three Java entries used Oracle GraalVM 21.0.2 Native Image with
-their upstream flags. All 10,000 station results matched after delimiter
-conversion. The original leaderboard uses a RAM disk. The warm filesystem
-numbers apply to this local dataset and machine.
+All 10,000 station results matched after delimiter conversion. These
+numbers are specific to this machine and input. The [official evaluation](https://github.com/gunnarmorling/1brc#evaluation)
+uses a RAM disk.
 
-### RAM disk (tmpfs)
+### Blood on tmpfs, seconds
 
 | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Trimmed mean (s) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0.922848 | 0.970407 | 0.924228 | 0.904322 | 0.905172 | **0.917416** |
 
-All 10,000 results matched the upstream Java baseline after delimiter conversion.
-The solver also matched the 12 upstream sample files.
+With the file evicted from the Linux page cache, the median of three
+separate disk runs was 2.082 s.
