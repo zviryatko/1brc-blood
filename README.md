@@ -73,7 +73,7 @@ turn reads Oslo, Akola and Rize. While the CPU waits for a row from one
 cursor, it can work on a row from another. Once one cursor reaches its
 boundary, the worker finishes the remaining rows individually.
 
-![One worker advances three independent cursors through nine input rows](docs/pipeline.png)
+![One worker advances three independent cursors through nine input rows](docs/three-cursors.png)
 
 ### Find the next row independently of temperature conversion
 
@@ -83,7 +83,7 @@ the next record. In the example the window advances 10 bytes to Rome.
 A packed multiply converts the digits to integer tenths. The scanner
 pads the final partial window and handles long names in eight-byte steps.
 
-![Two overlapping 32-byte windows start at Oslo and then Rome](docs/window.png)
+![Two overlapping 32-byte windows start at Oslo and then Rome](docs/overlapping-scans.png)
 
 ### Update one private table per worker
 

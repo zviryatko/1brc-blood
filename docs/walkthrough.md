@@ -38,7 +38,7 @@ I mapped the input read-only and split it into eight roughly equal byte ranges. 
 
 Imagine one worker gets those nine lines. Its 86 bytes are numbered 0 to 85. The cuts at bytes 28 and 57 fall inside rows, so the worker advances them to bytes 30 and 58. Now it has three starting points. Each cursor is just a number that remembers where to read next.
 
-![Three cursors start at bytes 0, 30 and 58. After one turn they point to 10, 40 and 67.](pipeline.png)
+![Three cursors start at bytes 0, 30 and 58. After one turn they point to 10, 40 and 67.](three-cursors.png)
 
 Read the diagram across. On turn one the worker reads Oslo, Akola and Rize. Then it records all three readings in its own table. On turn two the cursors have moved to Rome, Rize and Akola. The cursor that read Rize advanced nine bytes while the other two advanced ten. That’s why each needs its own position.
 
@@ -59,7 +59,7 @@ Zoom in on the left cursor. It needs to find the station name, the temperature a
 
 Blood’s SIMD operations let the CPU compare 32 bytes at once. I use the same bytes twice, once to mark every semicolon and once to mark every newline.
 
-![The 32-byte scan begins at Oslo. A semicolon at 4 and newline at 9 tell the cursor to restart at Rome at byte 10.](window.png)
+![The 32-byte scan begins at Oslo. A semicolon at 4 and newline at 9 tell the cursor to restart at Rome at byte 10.](overlapping-scans.png)
 
 Think of each comparison as a row of 32 lights. In the first window the semicolon lights come on at positions 4, 14 and 24. The newline lights come on at 9, 19 and 29. All I need is the first light in each row. The instruction called “count trailing zeros” gives me those positions.
 
