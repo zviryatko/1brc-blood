@@ -14,12 +14,15 @@ with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24).
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood build --release -o brc
-./scripts/generate.sh 1000000 sample.txt
-BLOOD_THREADS=8 ./brc sample.txt
+./scripts/generate.sh
+./brc
 ```
 
 Input is `station;temperature`. Output is `station;min;mean;max`, sorted by
-station name. The input path defaults to `input.txt`. Keep the file unchanged
+station name. The generator writes one billion rows to `measurements.txt`
+by default. The solver reads that file when called without arguments.
+For a smaller run, use `./scripts/generate.sh 1000000 sample.txt` and
+`BLOOD_THREADS=8 ./brc sample.txt`. Keep the file unchanged
 while it is mapped. The parser assumes valid challenge input and can trap
 on malformed rows. It accepts LF, CRLF and a final row without a newline.
 
@@ -110,7 +113,7 @@ infinity.
 
 ```sh
 ./scripts/check.sh
-./scripts/generate.sh 1000000000 measurements.txt
+./scripts/generate.sh 1000000 sample.txt
 ```
 
 The check runs six Blood tests and compares 250,000 generated rows with

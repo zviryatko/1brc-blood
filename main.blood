@@ -228,7 +228,7 @@ fn calculate(data: [u8]) -> str needs { std.tasks.Tasks } fails { std.Malformed 
 pub fn main() fails { std.sys.IoError, std.os.Errno, std.Malformed } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
-        let path = if args.len() > 0 { args[0].clone() } else { "input.txt" }
+        let path = if args.len() > 0 { args[0].clone() } else { "measurements.txt" }
         let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
         let result = try calculate(file.view_of())
         std.ReadMap.close(move file)?

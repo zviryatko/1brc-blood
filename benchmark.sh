@@ -19,7 +19,7 @@ fi
 work=$(mktemp -d "$ram/brc.XXXXXXXX")
 trap 'rm -r -- "$work"' EXIT
 cp brc "$work/"
-cmd='./brc measurements.txt'
+cmd='./brc'
 if $warm_fs; then
     # Keep the original inode and its page cache across all executions.
     ln -s -- "$(realpath -e -- "$input")" "$work/measurements.txt"

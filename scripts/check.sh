@@ -7,6 +7,8 @@ blood test --release
 blood build --release -o "$tmp/brc"
 ./scripts/generate.sh 250000 "$tmp/test.txt"
 BLOOD_THREADS=8 "$tmp/brc" "$tmp/test.txt" > "$tmp/actual"
+(cd "$tmp" && ln -s test.txt measurements.txt && BLOOD_THREADS=8 ./brc > default.out)
+cmp "$tmp/actual" "$tmp/default.out"
 python3 - "$tmp" <<'PY'
 from pathlib import Path
 import sys
