@@ -10,12 +10,18 @@ I built this with Codex in [Blood](https://github.com/anomalyco/blood), using it
 
 ## A small result hiding in a large file
 
-The [One Billion Row Challenge](https://1brc.dev/) asks for the minimum, mean and maximum temperature at each weather station. Here are three lines of the input.
+The [One Billion Row Challenge](https://1brc.dev/) asks for the minimum, mean and maximum temperature at each weather station. Let’s follow nine lines in the order they appear in the file. The last line ends with a newline too.
 
 ```
 Oslo;-7.3
 Rome;21.4
+Lima;18.2
+Akola;2.0
+Rize;4.0
 Oslo;2.1
+Rize;3.0
+Akola;1.0
+Rome;8.2
 ```
 
 The two Oslo readings become one output line.
@@ -30,9 +36,11 @@ My input has 10,000 stations. That means each output line summarizes roughly 100
 
 I mapped the input read-only and split it into eight roughly equal byte ranges. If a boundary lands inside a station name, I move it forward to the next line. Both workers use the same boundary, so neither has to repair a partial record.
 
-![Two workers find Oslo readings of −7.3 and 2.1 degrees. Their combined average is −2.6 degrees.](pipeline.png)
+Imagine one worker gets those nine lines. Its 86 bytes are numbered 0 to 85. The cuts at bytes 28 and 57 fall inside rows, so the worker advances them to bytes 30 and 58. Now it has three starting points. Each cursor is just a number that remembers where to read next.
 
-Inside each range, a worker starts three cursors at line boundaries about a third of a range apart. In the hot loop it reads one record from each cursor before updating its private table.
+![Three cursors start at bytes 0, 30 and 58. After one turn they point to 10, 40 and 67.](pipeline.png)
+
+Read the diagram across. On turn one the worker reads Oslo, Akola and Rize. Then it records all three readings in its own table. On turn two the cursors have moved to Rome, Rize and Akola. The cursor that read Rize advanced nine bytes while the other two advanced ten. That’s why each needs its own position.
 
 ```blood
 let a = read_row(data, mut left)
@@ -47,17 +55,17 @@ Those six lines still run on one thread. With one cursor, the CPU needs the end 
 
 ## Find the newline before doing the arithmetic
 
-My first parser walked the name until it hit a semicolon, parsed the temperature, then stepped over the newline. That put the entire temperature calculation on the path to the next record.
+Zoom in on the left cursor. It needs to find the station name, the temperature and the start of the next row. Only the first two are needed to update Oslo. Only the last one is needed to start Rome.
 
-Blood’s SIMD operations let me ask two questions about the same 32 bytes. Which positions contain a semicolon? Which contain a line feed?
+Blood’s SIMD operations let the CPU compare 32 bytes at once. I use the same bytes twice, once to mark every semicolon and once to mark every newline.
 
-![The semicolon ends the name Oslo and the line break marks the start of the next row for Rome.](window.png)
+![The 32-byte scan begins at Oslo. A semicolon at 4 and newline at 9 tell the cursor to restart at Rome at byte 10.](window.png)
 
-For Oslo, the first four bytes are the name. The semicolon is at offset 4 and the newline at 9. As soon as the CPU knows that second offset, it can calculate the next address. The temperature can wait.
+Think of each comparison as a row of 32 lights. In the first window the semicolon lights come on at positions 4, 14 and 24. The newline lights come on at 9, 19 and 29. All I need is the first light in each row. The instruction called “count trailing zeros” gives me those positions.
 
-Each comparison returns a bit mask. Counting trailing zeros finds its first match. For short names I clear every byte from the semicolon onward and keep three 64-bit words. A longer name takes a separate path that checks the original file bytes. A partial window at the end of the file is padded with zeros.
+I keep the four bytes spelling Oslo and clear everything from the semicolon onward. That gives the table a consistent key whether the reading is −7.3 or 2.1. Meanwhile the cursor can jump to byte 10. The next 32-byte window overlaps the first, but the worker processes each record only once.
 
-In diagnostic builds, the estimated cost of traversing the rows fell from about 525 ms to 304 ms when I switched to the SIMD version. I got those estimates by timing builds with work added in stages. The CPU overlaps operations, so the differences are approximate.
+When a name is too long to fit in the 23-byte key, the parser continues in eight-byte steps and checks the original name in the file on a possible match. Near the end of the file the last window is padded with zeros so the scan stays inside the mapping.
 
 ## How −7.3 becomes −73
 
@@ -74,13 +82,17 @@ Read the multiplier as four bytes, 100, 10, 0 and 1. For 21.4 the useful terms a
 
 I store the minimum and maximum in signed 16-bit integers. The sum needs 64 bits because a single station could receive all billion measurements. Each worker keeps a count as well. If one worker saw Oslo once and another saw it a thousand times, averaging their two means would give that single reading far too much weight. I add sums and counts first and round once at the end.
 
-## The smaller table lost
+## Why Akola and Rize both start at slot 324
 
-I tried a compact index that pointed into a dense array of stations. It saved space, but the CPU had to read the index before it knew which station to load. That extra dependency cost more than the smaller footprint saved.
+Each worker keeps a table of numbered slots. A hash takes the bytes of a name and produces a starting slot. Two names can produce the same number. Akola and Rize really do in the small table used for this example.
 
-The version I kept puts the name, length and running statistics in one 64-byte slot. On a direct hit for a name up to 23 bytes, the worker can update immediately. A collision makes it walk to the next slot. Longer names get a full comparison before any update.
+![Akola takes slot 324. Rize checks 324, moves to 325 and updates that same slot on its next visit.](lookup.png)
 
-For the big file I doubled the slots per worker and shrank the final merge table. Table memory went from 72 MiB to 130 MiB across eight workers and the merge. In consecutive RAM-disk benchmarks, wall time fell from 1.003 to 0.917 seconds.
+On the first turn, Akola arrives first and claims slot 324. Rize checks 324, sees a different name and tries 325. It’s empty, so the worker puts Rize there. On the second turn Rize starts at 324 again, finds its own name at 325 and adds 4.0 to the earlier 3.0. Akola’s total stays untouched.
+
+Most names land on their own slot immediately. I keep the name bytes, length and running statistics together in one 64-byte slot. On a short-name match the CPU can update the numbers without following a pointer to a second array. The cost is space. Eight large worker tables and the smaller merge table use 130 MiB.
+
+No other worker writes to this table. One final pass combines the workers’ entries by name, rounds the means and sorts the city names. The three cursors can visit the rows out of file order because adding integer tenths and tracking the extremes gives the same answer in any order.
 
 ## What the stopwatch includes
 
