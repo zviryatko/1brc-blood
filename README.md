@@ -1,8 +1,9 @@
 # One Billion Row Challenge in Blood
 
-[main.blood](main.blood) processes **1 billion rows in 0.788 s** with a warm
-Linux page cache, or **0.917 s** on a RAM disk. Both timings use eight cores
-of a Ryzen 9 9950X3D and the same 15.42 GB synthetic file with 10,000 stations.
+[main.blood](main.blood) processes **1 billion rows in 0.780 s** on tmpfs
+with `huge=always`. The same run series measured **0.988 s** with
+`huge=never`. Both use eight cores of a Ryzen 9 9950X3D and the same
+15.42 GB synthetic file with 10,000 stations.
 
 [Algorithm](#how-it-works) · [Benchmarks](#benchmarks) · [Challenge rules](https://1brc.dev/) · [Blood guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/README.md)
 
@@ -133,14 +134,27 @@ a different distribution.
 ## Benchmarks
 
 ```sh
-./benchmark.sh --warm-fs   # Preload the original file and check residency
-./benchmark.sh             # Copy the input to tmpfs before timing
+./benchmark.sh                     # Use the existing tmpfs policy
+./benchmark.sh --huge=always       # Private tmpfs, request huge pages
+./benchmark.sh --huge=within_size  # Request them within the current file size
+./benchmark.sh --huge=advise       # Require a huge-page hint from the application
+./benchmark.sh --huge=never        # Disable automatic huge-page allocation
+./benchmark.sh --warm-fs           # Preload the original file and check residency
 ```
 
-Both modes accept an optional input path and default to `measurements.txt`.
-Install Hyperfine, Python 3 and util-linux. Set `RAMDISK` to an executable
-tmpfs if `/tmp` is on disk. The default mode needs space there for the
-entire file. Warm mode uses `fincore` to check the file is fully cached.
+All modes accept an optional input path and default to `measurements.txt`.
+Install Hyperfine, Python 3 and util-linux. The default and warm modes
+use an executable tmpfs for the program. Set `RAMDISK` if `/tmp` is on disk.
+The default mode copies the whole input there. Warm mode uses `fincore`
+to check that the original file is fully cached.
+
+Each `--huge=` run creates a fresh tmpfs in a private mount namespace
+before copying the input. The size limit is the input size plus 64 MiB.
+The mount disappears on exit. This requires Linux with unprivileged user
+namespaces and support for the requested [tmpfs policy](https://docs.kernel.org/admin-guide/mm/transhuge.html#tmpfs-mounts).
+The script leaves the host's mounts and global settings unchanged.
+If a runner blocks `unshare`, use the default mode with `RAMDISK` pointing
+to a tmpfs already mounted with the desired policy.
 
 Hyperfine times five complete executions after one warmup, including
 startup, output and exit. The script drops the fastest and slowest runs
@@ -164,11 +178,26 @@ All 10,000 station results matched after delimiter conversion. These
 numbers are specific to this machine and input. The [official evaluation](https://github.com/gunnarmorling/1brc#evaluation)
 uses a RAM disk.
 
-### Blood on tmpfs, seconds
+### Blood by memory policy, seconds
 
-| Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Trimmed mean (s) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.922848 | 0.970407 | 0.924228 | 0.904322 | 0.905172 | **0.917416** |
+Linux 7.3.11, eight cores, same input and release binary. The warm Btrfs
+comparison above came from a separate session. The table below includes
+all five wall-clock measurements for each policy.
+
+| Mode | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Trimmed mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--huge=always` | 0.773775 | 0.733837 | 0.765053 | 0.800023 | 0.844651 | **0.779617** |
+| `--warm-fs` (Btrfs) | 0.852228 | 0.818611 | 0.802931 | 0.785544 | 0.871603 | **0.824590** |
+| `--huge=within_size` | 0.849898 | 0.896306 | 0.849029 | 0.860425 | 0.818525 | **0.853117** |
+| Default (`/tmp`) | 0.926109 | 0.928066 | 0.966617 | 0.896677 | 0.932738 | **0.928971** |
+| `--huge=advise` | 0.932877 | 0.951114 | 1.011810 | 0.952906 | 0.906609 | **0.945632** |
+| `--huge=never` | 0.977493 | 0.938204 | 0.984659 | 1.002311 | 1.021159 | **0.988154** |
+
+Requesting huge pages reduced elapsed time by 21% compared with
+`huge=never` in this series. Larger pages can reduce the work Linux does
+when mapping and unmapping the input. Actual allocation depends on memory
+availability. An earlier five-run benchmark with `huge=always` measured
+0.737779 s. Copying the input and setting up the mount are outside the timer.
 
 With the file evicted from the Linux page cache, the median of three
 separate disk runs was 2.082 s.
